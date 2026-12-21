@@ -118,6 +118,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Micr
 
     <div class="sync-note" style="margin-top:20px">
         💡 <b>GitHub 同步模式</b>：所有设备的库存数据<b>实时同步</b>到 GitHub 仓库。任何人在任何网络上领用/撤销，其他设备刷新页面后即可看到最新库存。
+        <div style="margin-top:8px"><a href="#" onclick="forceReload()" style="color:#2c7be5;font-weight:bold;text-decoration:underline">🔄 领用异常？点此强制刷新数据</a></div>
       </div>
     </div>
   </div>
@@ -753,12 +754,14 @@ function openCheckoutModal(id, name) {
   setTimeout(() => document.getElementById('checkout-person').focus(), 100);
 }
 function closeCheckoutModal() { closeOverlay('checkout-modal'); currentCheckoutId = null; }
-function confirmCheckout() {
+async function confirmCheckout() {
   const person = document.getElementById('checkout-person').value.trim();
   if (!person) { showToast('请输入领用人姓名','error'); document.getElementById('checkout-person').focus(); return; }
   const amount = parseInt(document.getElementById('checkout-amount').value) || 1;
   if (amount <= 0) { showToast('领用数量必须大于0','error'); return; }
-  const data = loadLocal();
+  // 提交前先拉云端最新数据合并，避免用本机旧缓存误判库存/限领
+  const fresh = await loadData();
+  const data = fresh || loadLocal();
   const item = data.items.find(it => it.id === currentCheckoutId);
   if (!item) { showToast('物资不存在','error'); return; }
   if (item.quantity < amount) { showToast('库存仅剩 '+item.quantity+' 个，无法领用 '+amount+' 个','error'); return; }
@@ -1107,23 +1110,37 @@ function loadDemoData() {
   renderLogs();
 }
 
+// 强制刷新：清除本机缓存，绕过 CDN 从云端重新拉取最新数据（解决某台手机缓存旧数据导致领用异常）
+async function forceReload() {
+  if (!confirm('将清除本机缓存并重新加载云端最新数据。若本机有尚未同步的领用记录，请先确保网络正常。确定继续？')) return;
+  showToast('正在从云端重新加载…', 'info');
+  try {
+    localStorage.removeItem(STORAGE_KEY);
+    _currentSha = null;
+    const cloud = await loadCloud();
+    if (cloud && cloud.items && cloud.items.length > 0) {
+      saveLocal(cloud);
+      renderInventory();
+      renderLogs();
+      showToast('✅ 已刷新：加载云端最新数据（'+cloud.items.length+' 种物资）', 'success');
+    } else {
+      showToast('云端读取失败，请检查网络后重试', 'error');
+    }
+  } catch(e) {
+    showToast('刷新失败：'+e.message, 'error');
+  }
+}
+
 // 主初始化：GitHub 数据优先
 async function init() {
-  // 1. 尝试从 GitHub 加载
-  var cloud = await loadCloud();
-  if (cloud && cloud.items && cloud.items.length > 0) {
-    saveLocal(cloud);
+  // 1. 走统一加载：云端 + 本地合并，本机有未同步记录时自动推回云端
+  var data = await loadData();
+  if (data && data.items && data.items.length > 0) {
     showToast('已同步最新库存数据', 'success');
   } else {
-    // 2. GitHub 无数据时，加载本地数据
-    var local = loadLocal();
-    if (!local.items.length) {
-      silentLoadDemoData();  // 首次访问，静默加载初始数据
-      showToast('已自动加载初始库存数据', 'success');
-    } else {
-      // 本地有数据但 GitHub 没有，上传到 GitHub
-      syncCloud(local);
-    }
+    // 云端与本地均无数据：首次访问，静默加载初始数据
+    silentLoadDemoData();
+    showToast('已自动加载初始库存数据', 'success');
   }
   // 3. 数据迁移：为已有串口/电源/PCAN相关物资添加分组标记
   var data = loadLocal();
